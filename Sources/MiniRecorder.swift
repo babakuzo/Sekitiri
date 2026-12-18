@@ -7,25 +7,40 @@ import SwiftUI
 // in front, a small pill floats above every app (including full-screen calls)
 // with the time, mic activity, Mark, Pause and Stop. When Sekitiri spots a
 // call in the background, the same panel asks whether to record.
-// Drag it anywhere; it settles into the nearest corner.
+// Drag it by its background anywhere on screen; it stays where you drop it
+// and grows away from the screen edge it sits nearest.
 // ============================================================================
 
 @MainActor
 final class MiniRecorderController {
     static let enabledKey = "miniRecorder"
     private static let cornerKey = "miniRecorderCorner"
+    private static let offsetKey = "miniRecorderOffset"
 
     private let model: AppModel
     private var panel: MiniRecorderPanel?
     private var cancellables: Set<AnyCancellable> = []
-    private var isSnapping = false
-    private var snapCheck: DispatchWorkItem?
+    private var isPlacing = false
+    private var settleCheck: DispatchWorkItem?
     private var contentSize = CGSize(width: 320, height: 52)
 
-    /// 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right.
+    /// The corner the panel is measured from: 0 top-left, 1 top-right,
+    /// 2 bottom-left, 3 bottom-right. Whichever is nearest its centre.
     private var corner: Int {
         get { UserDefaults.standard.object(forKey: Self.cornerKey) as? Int ?? 1 }
         set { UserDefaults.standard.set(newValue, forKey: Self.cornerKey) }
+    }
+
+    /// Distance from that corner's two screen edges. Measuring from the
+    /// nearest corner keeps the panel's near edge still when it changes size
+    /// (Starting… → time, the call card), so it never grows off screen.
+    private var offset: CGSize {
+        get {
+            guard let values = UserDefaults.standard.array(forKey: Self.offsetKey) as? [Double], values.count == 2
+            else { return CGSize(width: 16, height: 16) }
+            return CGSize(width: values[0], height: values[1])
+        }
+        set { UserDefaults.standard.set([Double(newValue.width), Double(newValue.height)], forKey: Self.offsetKey) }
     }
 
     init(model: AppModel) {
@@ -89,6 +104,8 @@ final class MiniRecorderController {
         )
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // The pill's background also carries a WindowDragGesture with a grab
+        // cursor; this keeps AppKit's own background drag as a fallback.
         panel.isMovableByWindowBackground = true
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -107,7 +124,7 @@ final class MiniRecorderController {
         panel.contentView = hosting
 
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduleSnap() }
+            MainActor.assumeIsolated { self?.scheduleSettle() }
         }
         return panel
     }
@@ -121,56 +138,67 @@ final class MiniRecorderController {
         // The content often changes size under a click (Record, Stop). Don't
         // drop that resize, or the panel stays too narrow and clips the pill;
         // apply it once the button is released.
-        if NSEvent.pressedMouseButtons != 0 { scheduleSnap(); return }
+        if NSEvent.pressedMouseButtons != 0 { scheduleSettle(); return }
         place(panel, animated: false)
     }
 
-    private func frame(for corner: Int, on screen: NSScreen) -> NSRect {
+    /// The saved position on this screen, pulled fully onto it.
+    private func frame(on screen: NSScreen) -> NSRect {
         let visible = screen.visibleFrame
-        let margin: CGFloat = 16
-        let x = corner % 2 == 0 ? visible.minX + margin : visible.maxX - contentSize.width - margin
-        let y = corner < 2 ? visible.maxY - contentSize.height - margin : visible.minY + margin
-        return NSRect(x: x, y: y, width: contentSize.width, height: contentSize.height)
+        let size = contentSize
+        let dx = min(max(offset.width, 0), max(visible.width - size.width, 0))
+        let dy = min(max(offset.height, 0), max(visible.height - size.height, 0))
+        let x = corner % 2 == 0 ? visible.minX + dx : visible.maxX - size.width - dx
+        let y = corner < 2 ? visible.maxY - size.height - dy : visible.minY + dy
+        return NSRect(x: x, y: y, width: size.width, height: size.height)
     }
 
     private func place(_ panel: NSPanel, animated: Bool) {
         guard let screen = panel.screen ?? NSScreen.main else { return }
-        let target = frame(for: corner, on: screen)
+        let target = frame(on: screen)
+        let current = panel.frame
+        guard abs(current.minX - target.minX) > 0.5 || abs(current.minY - target.minY) > 0.5
+                || current.size != target.size else { return }
         guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            isSnapping = true
+            isPlacing = true
             panel.setFrame(target, display: true)
-            isSnapping = false
+            isPlacing = false
             return
         }
-        isSnapping = true
+        isPlacing = true
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.28
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
             panel.animator().setFrame(target, display: true)
         } completionHandler: { [weak self] in
-            MainActor.assumeIsolated { self?.isSnapping = false }
+            MainActor.assumeIsolated { self?.isPlacing = false }
         }
     }
 
-    /// Waits until the drag ends (no mouse button held), then settles into
-    /// the corner nearest the panel's centre.
-    private func scheduleSnap() {
-        guard !isSnapping else { return }
-        snapCheck?.cancel()
+    /// Waits until the drag ends (no mouse button held), then remembers
+    /// where the panel was dropped. It only moves if it was dropped partly
+    /// off screen, and then just far enough to come fully back on.
+    private func scheduleSettle() {
+        guard !isPlacing else { return }
+        settleCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, let panel = self.panel else { return }
-                if NSEvent.pressedMouseButtons != 0 { self.scheduleSnap(); return }
+                if NSEvent.pressedMouseButtons != 0 { self.scheduleSettle(); return }
                 guard let screen = panel.screen ?? NSScreen.main else { return }
                 let visible = screen.visibleFrame
-                let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
-                let left = center.x < visible.midX
-                let top = center.y > visible.midY
+                let dropped = panel.frame
+                let left = dropped.midX < visible.midX
+                let top = dropped.midY > visible.midY
                 self.corner = (top ? 0 : 2) + (left ? 0 : 1)
+                self.offset = CGSize(
+                    width: max(0, left ? dropped.minX - visible.minX : visible.maxX - dropped.maxX),
+                    height: max(0, top ? visible.maxY - dropped.maxY : dropped.minY - visible.minY)
+                )
                 self.place(panel, animated: true)
             }
         }
-        snapCheck = work
+        settleCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 }
@@ -212,6 +240,7 @@ struct MiniRecorderPill: View {
                 .padding(4)
                 .background(SekitiriColor.tint, in: Circle())
                 .opacity(model.isPaused ? 0.45 : 1)
+                .allowsHitTesting(false)
                 .accessibilityHidden(true)
             Button { MainWindow.show() } label: {
                 Text(model.isStartingRecording ? "Starting…" : model.elapsed)
@@ -237,6 +266,7 @@ struct MiniRecorderPill: View {
                 ActivityWaveform(isActive: model.isHearingAudio && model.recording && !model.isPaused)
                     .scaleEffect(0.8)
                     .frame(width: 26)
+                    .allowsHitTesting(false)
             }
             circleButton("flag", help: "Mark this moment (⇧⌘M)", disabled: !model.recording || model.isPaused) { model.markMoment() }
             circleButton(model.isPaused ? "play.fill" : "pause.fill",
@@ -257,8 +287,8 @@ struct MiniRecorderPill: View {
         .padding(.leading, 12)
         .padding(.trailing, 8)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().stroke(SekitiriColor.border))
+        .background { Capsule().fill(.regularMaterial).windowDragHandle() }
+        .overlay(Capsule().stroke(SekitiriColor.border).allowsHitTesting(false))
         .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
     }
 
@@ -288,10 +318,12 @@ struct DetectedCallCard: View {
                 .foregroundStyle(SekitiriColor.ink)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
+                .allowsHitTesting(false)
             Text("Record it with Sekitiri? Make sure everyone has agreed to be recorded.")
                 .font(SekitiriType.meta)
                 .foregroundStyle(SekitiriColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
+                .allowsHitTesting(false)
             HStack(spacing: 10) {
                 Spacer()
                 Button("Not Now") { model.dismissDetectedCallPrompt() }
@@ -302,8 +334,18 @@ struct DetectedCallCard: View {
         }
         .padding(16)
         .frame(width: 340, alignment: .leading)
-        .background(SekitiriColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SekitiriColor.line))
+        .background {
+            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(SekitiriColor.surface).windowDragHandle()
+        }
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SekitiriColor.line).allowsHitTesting(false))
         .shadow(color: .black.opacity(0.16), radius: 12, y: 6)
+    }
+}
+
+private extension View {
+    /// Drags the floating panel from this view, with the open-hand cursor
+    /// so it reads as something you can pick up.
+    func windowDragHandle() -> some View {
+        gesture(WindowDragGesture()).pointerStyle(.grabIdle)
     }
 }
